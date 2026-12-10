@@ -1,4 +1,4 @@
-// A working token-radar-01 entry (Node 22, standard library only), radar-3.
+// A working token-radar-01 entry (Node 22, standard library only), radar-4.
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
 // fits the peer-odds model on the snapshot itself, scores every pre-token protocol, writes
@@ -92,6 +92,6 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: peer odds AUC full ${validation.auc_full.toFixed(3)}, held-out ${validation.auc_held_out.toFixed(3)} (n=${validation.held_out_n}), walk-forward ${validation.auc_walk_forward.toFixed(3)} (n=${validation.walk_forward_n})\n` +
+    `token radar: peer odds AUC full ${validation.auc_full.toFixed(3)}, held-out ${validation.auc_held_out.toFixed(3)} (n=${validation.held_out_n}), listing-date grouped ${validation.auc_listed_date_grouped.toFixed(3)} (n=${validation.listed_date_grouped_n})\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

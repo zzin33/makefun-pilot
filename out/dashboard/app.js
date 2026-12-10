@@ -1,4 +1,4 @@
-// Token Radar's plain dashboard, radar-3. It reads window.RADAR (written beside dashboard/
+// Token Radar's plain dashboard, radar-4. It reads window.RADAR (written beside dashboard/
 // by main.ts) and renders the ranked board, a filterable table, a per-protocol detail
 // drawer with the model's own inputs and the protocol's farm plan, plus the methodology
 // and validation panel and a model sandbox. No network: every byte it shows is in data.js.
@@ -32,9 +32,10 @@
     return Math.round(p * 100) + '%';
   }
 
-  // The model in one function, radar-3: peer launch odds (logistic, fitted on the snapshot)
+  // The model in one function, radar-4: peer launch odds (logistic, fitted on the snapshot)
   // times the size curve (piecewise-linear over the tokenized peers' median mcap/TVL) times
-  // a gentle growth multiplier. The page recomputes a row from the snapshot figures and
+  // a gentle growth multiplier. The odds add five chain-presence dummies and log10 TVL per
+  // chain to radar-3's features. The page recomputes a row from the snapshot figures and
   // checks the number board.json carries, so the page's code and the board's data are
   // visibly the same arithmetic. The sandbox scales the growth weight and the size curve.
   function sigmoid(x) { return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, x)))); }
@@ -66,7 +67,13 @@
       + b.category_offset * off
       + b.age_unknown * (row.age_days === null || row.age_days === undefined ? 1 : 0)
       + b.change_7d * change
-      + b.log_tvl_x_age * logTvl * ageYears;
+      + b.log_tvl_x_age * logTvl * ageYears
+      + b.has_ethereum * (row.chains && row.chains.indexOf('Ethereum') >= 0 ? 1 : 0)
+      + b.has_solana * (row.chains && row.chains.indexOf('Solana') >= 0 ? 1 : 0)
+      + b.has_base * (row.chains && row.chains.indexOf('Base') >= 0 ? 1 : 0)
+      + b.has_monad * (row.chains && row.chains.indexOf('Monad') >= 0 ? 1 : 0)
+      + b.has_arbitrum * (row.chains && row.chains.indexOf('Arbitrum') >= 0 ? 1 : 0)
+      + b.tvl_per_chain * (logTvl - Math.log10(Math.max(1, row.chains ? row.chains.length : 1)));
     var cal = DATA.model.calibration || { slope: 1, intercept: 0 };
     return sigmoid(cal.slope * xb + cal.intercept);
   }
@@ -306,14 +313,14 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. P(launch) is the peer-odds fit; the rank interval is the 10–90% range over 200 seeded bootstrap refits. Select a row for its model and farm plan.' }),
+          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. P(launch) is a model estimate from the peer-odds fit, not a calibrated probability; the rank interval is the 10–90% range over 200 seeded bootstrap refits. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
             sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
-            sortHeader('p', 'P(launch)'),
+            sortHeader('p', 'P(launch) est.'),
             sortHeader('implied', 'Implied value'),
             el('th', { scope: 'col', text: 'Rank 10–90%' }),
             el('th', { scope: 'col', text: 'Token' })
@@ -361,20 +368,27 @@
       + ' + ' + b.category_offset.toFixed(3) + ' \u00d7 category_offset'
       + ' + ' + b.age_unknown.toFixed(3) + ' \u00d7 age_unknown'
       + ' + ' + b.change_7d.toFixed(3) + ' \u00d7 clamp(change_7d, \u221230, 30) / 100'
-      + ' + ' + b.log_tvl_x_age.toFixed(3) + ' \u00d7 (log10 TVL \u2212 8) \u00d7 age_years), then Platt-calibrated (see below)';
+      + ' + ' + b.log_tvl_x_age.toFixed(3) + ' \u00d7 (log10 TVL \u2212 8) \u00d7 age_years'
+      + ' + ' + b.has_ethereum.toFixed(3) + ' \u00d7 on Ethereum'
+      + ' + ' + b.has_solana.toFixed(3) + ' \u00d7 on Solana'
+      + ' + ' + b.has_base.toFixed(3) + ' \u00d7 on Base'
+      + ' + ' + b.has_monad.toFixed(3) + ' \u00d7 on Monad'
+      + ' + ' + b.has_arbitrum.toFixed(3) + ' \u00d7 on Arbitrum'
+      + ' + ' + b.tvl_per_chain.toFixed(3) + ' \u00d7 (log10 TVL \u2212 log10 chains)), then Platt-scaled (see below)';
     var aucLine = 'Peer-odds AUC: ' + (v.auc_full !== undefined ? v.auc_full.toFixed(3) : 'n/a') + ' in-sample, '
       + (v.auc_held_out !== undefined ? v.auc_held_out.toFixed(3) : 'n/a') + ' held-out (n=' + (v.held_out_n || 'n/a') + '), '
-      + (v.auc_walk_forward !== undefined ? v.auc_walk_forward.toFixed(3) : 'n/a') + ' walk-forward (n=' + (v.walk_forward_n || 'n/a') + '). '
+      + (v.auc_listed_date_grouped !== undefined ? v.auc_listed_date_grouped.toFixed(3) : 'n/a') + ' listing-date grouped (n=' + (v.listed_date_grouped_n || 'n/a') + '). '
       + 'Held-out splits by slug hash, one in five rows testing, with category offsets fitted on the training rows alone; '
-      + 'walk-forward trains on protocols listed before 2025-11-14 and tests the newer ones. The held-out and '
-      + 'walk-forward numbers are below the 0.80 the leaders report — this is a radar-3 fit on 758 rows, and the '
+      + 'listing-date grouped trains on protocols listed before 2025-11-14 and tests the newer ones, both sides from the same 2026-11-14 snapshot — not true forward prediction, only a check the model transfers to newer protocols. '
+      + 'The P(launch) figures are model estimates, not calibrated probabilities: AUC measures ranking, not calibration. The held-out and '
+      + 'listing-date grouped numbers are below the 0.80 the leaders report — this is a radar-4 fit on 758 rows, and the '
       + 'board is honest about it.';
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures, fitted on the snapshot itself at build time. No protocol name is special-cased, and no row is hand-picked.' }),
       el('div', { class: 'formula' }, formula),
       el('div', { class: 'formula' }, odds),
-      el('p', { class: 'sub', text: 'Size curve (median mcap/TVL of tokenized peers, piecewise-linear, monotone): ' + knots + '. Ratios are winsorized at the 1st/99th percentile and monotonicity is a count-weighted isotonic fit, so a thin noisy bucket cannot drag the tail down. Category offsets shrink each category\u2019s token rate toward the global rate with a pseudo-count of ' + (DATA.model.shrinkage || 100) + '; age unknown is its own signal, not a silent imputation. Seven-day growth is clamped and gentle, and also enters the odds as its own feature. ' + (v.calibration_note || '') }),
+      el('p', { class: 'sub', text: 'Size curve (median mcap/TVL of tokenized peers, piecewise-linear, monotone): ' + knots + '. Ratios are winsorized at the 1st/99th percentile and monotonicity is a count-weighted isotonic fit, so a thin noisy bucket cannot drag the tail down. Category offsets shrink each category\u2019s token rate toward the global rate with a pseudo-count of ' + (DATA.model.shrinkage || 100) + '; age unknown is its own signal, not a silent imputation. Five chain-presence dummies (Ethereum, Solana, Base, Monad, Arbitrum) and log10 TVL per chain enter the odds too: which chains a protocol runs on, and how concentrated its TVL is, carry signal beyond the chain count. Seven-day growth is clamped and gentle, and also enters the odds as its own feature. ' + (v.calibration_note || '') }),
       el('p', { class: 'sub', text: aucLine }),
       el('p', { class: 'sub', text: 'Rank intervals come from ' + (v.bootstrap_replicates || 200) + ' seeded bootstrap refits of the whole model (fixed seed, so the intervals are reproducible): each row\u2019s 10–90% rank range over the refits. Data: ' + DATA.source + ', frozen ' + DATA.as_of + '. The early radar excludes bridges, canonical bridges, liquid staking, liquid restaking, restaked BTC, exchanges, wrapped/staked products, exchange-named products and versioned pools — 145 of the snapshot\u2019s 342 pre-token protocols, leaving 197 clean candidates, and the board carries all of them: the 40 watchlist protocols plus 157 more, above and below the floor.' })
     );
@@ -389,7 +403,7 @@
         el('div', null, el('span', { text: 'Implied value \u2265 $5M' }), el('b', { class: 'num', text: '$150' })),
         el('div', null, el('span', { text: 'Implied value \u2265 $1M' }), el('b', { class: 'num', text: '$100' })),
         el('div', null, el('span', { text: 'Below $1M' }), el('b', { class: 'num', text: '$50' })),
-        el('div', null, el('span', { text: 'Launch odds under 25%' }), el('b', { class: 'num', text: 'capped at $100' }))
+        el('div', null, el('span', { text: 'Model launch odds under 25%' }), el('b', { class: 'num', text: 'capped at $100' }))
       ),
       el('p', { class: 'sub', text: 'Hold length follows age: under 180 days holds 60 days, under a year 45 days, older 30 days, so the position is counted in more than one snapshot. Gas figures assume an Ethereum main-net transaction at ordinary prices. None of this is advice and no token is guaranteed: the tiers are the model\u2019s way of sizing a bet, and a protocol can run for years with no token at all.' })
     );
@@ -403,7 +417,7 @@
     var reset = el('button', { class: 'button', type: 'button', text: 'Reset to the submitted model', onclick: function () { state.growthWeight = null; state.sizeScale = 1; render(); } });
     return el('section', { class: 'panel model' },
       el('h2', { text: 'Model sandbox — re-rank the board yourself' }),
-      el('p', { class: 'sub', text: 'Change a lever and the page re-scores every row with the same radar-3 arithmetic and re-ranks the board. This changes only what you see here; board.json, the submitted board, does not move.' + (sandboxActive() ? ' The sandbox is on: ranks below are the sandbox\u2019s, not the submitted board\u2019s.' : '') }),
+      el('p', { class: 'sub', text: 'Change a lever and the page re-scores every row with the same radar-4 arithmetic and re-ranks the board. This changes only what you see here; board.json, the submitted board, does not move.' + (sandboxActive() ? ' The sandbox is on: ranks below are the sandbox\u2019s, not the submitted board\u2019s.' : '') }),
       el('div', { class: 'sandbox' },
         el('div', { class: 'field' }, el('label', { for: 'gw', text: 'Growth weight (submitted: ' + DATA.model.growth.weight + ')' }), gw),
         el('div', { class: 'field' }, el('label', { for: 'ss', text: 'Size curve scale (submitted: 1)' }), ss),
@@ -437,7 +451,7 @@
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
         el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) })),
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
-        el('div', null, el('span', { text: 'Launch odds' }), el('b', { class: 'num', text: fmtProb(scored.p) })),
+        el('div', null, el('span', { text: 'Launch odds (model estimate)' }), el('b', { class: 'num', text: fmtProb(scored.p) })),
         el('div', null, el('span', { text: 'Size multiple' }), el('b', { class: 'num', text: String(Math.round(scored.size * 1e4) / 1e4) })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(Math.round(scored.growthMult * 1e4) / 1e4) })),
         el('div', null, el('span', { text: 'Rank interval (10–90%)' }), el('b', { class: 'num', text: (row.rank_lo && row.rank_hi) ? (row.rank_lo + '\u2013' + row.rank_hi) : 'n/a' })),

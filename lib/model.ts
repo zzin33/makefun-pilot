@@ -1,4 +1,4 @@
-// Token Radar's model, radar-3: one sealed snapshot in, one ranked board out.
+// Token Radar's model, radar-4: one sealed snapshot in, one ranked board out.
 //
 // The board covers every clean pre-token protocol in the snapshot (all 197 rankable:
 // the 40 watchlist protocols plus every other clean pre-token protocol, above or below
@@ -11,17 +11,22 @@
 //   P(launch)  peer odds: a logistic regression fitted on the snapshot itself, label "has a
 //                token", features log10 TVL, age in years, chain count, seven-day TVL
 //                change (clamped to +/-30%), the log10 TVL x age interaction (big old
-//                protocols behave differently from big young ones), and a shrunk category
+//                protocols behave differently from big young ones), a shrunk category
 //                offset (each category's token rate pulled toward the global rate with a
-//                pseudo-count of 100, chosen by 5-fold cross-validation). Age unknown is
-//                its own signal: protocols with no listed_at behave like old ones, so the
-//                fit carries an age-unknown indicator instead of silently imputing.
+//                pseudo-count of 100, chosen by 5-fold cross-validation), five
+//                chain-presence dummies (Ethereum, Solana, Base, Monad, Arbitrum:
+//                which chains a protocol runs on carries signal beyond how many),
+//                and log10 TVL per chain (concentrated TVL reads differently from the
+//                same TVL spread thin). Age unknown is its own signal: protocols with
+//                no listed_at behave like old ones, so the fit carries an age-unknown
+//                indicator instead of silently imputing.
 //                The fit is L2-regularized (ridge 0.1, also chosen by 5-fold CV against
-//                the walk-forward split). The raw odds are then Platt-calibrated: the
+//                the listing-date grouped split). The raw odds are then Platt-scaled: the
 //                calibration slope and intercept are fitted on cross-fitted out-of-fold
-//                logits (5 folds by slug hash), so the probabilities the board shows are
-//                calibrated without touching the ranking — Platt is monotone, so the
-//                AUCs and the board order are the raw fit's.
+//                logits (5 folds by slug hash). The board's figures are model estimates,
+//                not guaranteed calibrated probabilities — AUC measures ranking, not
+//                calibration. Platt is monotone, so the AUCs and the board order are the
+//                raw fit's.
 //   size       the size curve: the median mcap/TVL of already-tokenized peers, by log10 TVL
 //                bucket, after winsorizing the ratios at the 1st/99th percentile (one
 //                protocol's ratio reaches 400x) and enforcing monotone decrease with a
@@ -33,7 +38,7 @@
 //
 // The fit runs at build time, on the snapshot the grader hands in, so the numbers the dashboard
 // shows are the numbers this snapshot supports — no constants smuggled in from outside. The
-// validation (held-out and walk-forward AUC) and the rank intervals (a seeded bootstrap, fixed
+// validation (held-out and listing-date grouped AUC) and the rank intervals (a seeded bootstrap, fixed
 // seed, so two runs agree byte for byte) are computed the same way and travel in data.js.
 // No protocol name is ever special-cased: the same function scores every row.
 
@@ -70,6 +75,12 @@ export interface LogisticParams {
   age_unknown: number;
   change_7d: number;
   log_tvl_x_age: number;
+  has_ethereum: number;
+  has_solana: number;
+  has_base: number;
+  has_monad: number;
+  has_arbitrum: number;
+  tvl_per_chain: number;
 }
 
 /** The Platt calibration of the peer odds: calibrated p = sigmoid(slope * logit + intercept). */
@@ -101,7 +112,7 @@ export interface ModelConstants {
 }
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** The category-offset shrinkage, chosen by 5-fold cross-validation (see fitModel). */
 export const CATEGORY_SHRINKAGE = 100;
@@ -186,9 +197,9 @@ export interface LiveRow {
 export interface Validation {
   auc_full: number;
   auc_held_out: number;
-  auc_walk_forward: number;
+  auc_listed_date_grouped: number;
   held_out_n: number;
-  walk_forward_n: number;
+  listed_date_grouped_n: number;
   bootstrap_replicates: number;
   size_curve_note: string;
   calibration_note: string;
@@ -343,6 +354,12 @@ function features(p: SnapshotProtocol, asOf: string, offsets: Record<string, num
     age === null ? 1 : 0,
     clamp(finite(p.change_7d, 0), -30, 30) / 100,
     logTvl * ageYears,
+    p.chains.includes('Ethereum') ? 1 : 0,
+    p.chains.includes('Solana') ? 1 : 0,
+    p.chains.includes('Base') ? 1 : 0,
+    p.chains.includes('Monad') ? 1 : 0,
+    p.chains.includes('Arbitrum') ? 1 : 0,
+    logTvl - Math.log10(Math.max(1, p.chains.length)),
   ];
 }
 
@@ -410,6 +427,12 @@ export function fitLogistic(
     age_unknown: beta[5],
     change_7d: beta[6],
     log_tvl_x_age: beta[7],
+    has_ethereum: beta[8],
+    has_solana: beta[9],
+    has_base: beta[10],
+    has_monad: beta[11],
+    has_arbitrum: beta[12],
+    tvl_per_chain: beta[13],
   };
 }
 
@@ -429,7 +452,13 @@ export function launchProbability(
     beta.category_offset * f[4] +
     beta.age_unknown * f[5] +
     beta.change_7d * f[6] +
-    beta.log_tvl_x_age * f[7];
+    beta.log_tvl_x_age * f[7] +
+    beta.has_ethereum * f[8] +
+    beta.has_solana * f[9] +
+    beta.has_base * f[10] +
+    beta.has_monad * f[11] +
+    beta.has_arbitrum * f[12] +
+    beta.tvl_per_chain * f[13];
   return sigmoid(xb);
 }
 
@@ -449,7 +478,13 @@ export function launchLogit(
     beta.category_offset * f[4] +
     beta.age_unknown * f[5] +
     beta.change_7d * f[6] +
-    beta.log_tvl_x_age * f[7]
+    beta.log_tvl_x_age * f[7] +
+    beta.has_ethereum * f[8] +
+    beta.has_solana * f[9] +
+    beta.has_base * f[10] +
+    beta.has_monad * f[11] +
+    beta.has_arbitrum * f[12] +
+    beta.tvl_per_chain * f[13]
   );
 }
 
@@ -665,7 +700,7 @@ export function sizeCurveNote(knots: SizeKnot[]): string {
   );
 }
 
-/** The validation numbers: full-fit, held-out and walk-forward AUC on this snapshot. */
+/** The validation numbers: full-fit, held-out and listing-date grouped AUC on this snapshot. */
 export function validateModel(snapshot: Snapshot): { validation: Validation; model: ModelConstants } {
   const model = fitModel(snapshot);
   const scoreAll = (p: SnapshotProtocol): number => launchProbability(p, snapshot.as_of, model.logistic, model.category_offsets);
@@ -676,26 +711,29 @@ export function validateModel(snapshot: Snapshot): { validation: Validation; mod
   const { offsets: offTrain } = fitCategoryOffsets(train);
   const betaTrain = fitLogistic(train, snapshot.as_of, offTrain);
   const aucHeldOut = auc(test, (p) => launchProbability(p, snapshot.as_of, betaTrain, offTrain));
-  // Walk forward: listed before 2025-11-14 trains (unknown age joins the old side), the rest tests.
+  // Listing-date grouped: listed before 2025-11-14 trains (unknown age joins the old side),
+  // the rest tests. Both sides come from the same 2026-11-14 snapshot, so this is not true
+  // forward prediction — it checks the model transfers to newer protocols.
   const cut = Date.parse('2025-11-14T00:00:00Z');
-  const wfTrain = snapshot.protocols.filter((p) => !p.listed_at || Date.parse(`${p.listed_at}T00:00:00Z`) < cut);
-  const wfTest = snapshot.protocols.filter((p) => p.listed_at !== null && Date.parse(`${p.listed_at}T00:00:00Z`) >= cut);
-  const { offsets: offWf } = fitCategoryOffsets(wfTrain);
-  const betaWf = fitLogistic(wfTrain, snapshot.as_of, offWf);
-  const aucWalkForward = auc(wfTest, (p) => launchProbability(p, snapshot.as_of, betaWf, offWf));
+  const ldTrain = snapshot.protocols.filter((p) => !p.listed_at || Date.parse(`${p.listed_at}T00:00:00Z`) < cut);
+  const ldTest = snapshot.protocols.filter((p) => p.listed_at !== null && Date.parse(`${p.listed_at}T00:00:00Z`) >= cut);
+  const { offsets: offLd } = fitCategoryOffsets(ldTrain);
+  const betaLd = fitLogistic(ldTrain, snapshot.as_of, offLd);
+  const aucListedDateGrouped = auc(ldTest, (p) => launchProbability(p, snapshot.as_of, betaLd, offLd));
   return {
     validation: {
       auc_full: aucFull,
       auc_held_out: aucHeldOut,
-      auc_walk_forward: aucWalkForward,
+      auc_listed_date_grouped: aucListedDateGrouped,
       held_out_n: test.length,
-      walk_forward_n: wfTest.length,
+      listed_date_grouped_n: ldTest.length,
       bootstrap_replicates: BOOTSTRAP_REPLICATES,
       size_curve_note: sizeCurveNote(model.size_knots),
       calibration_note:
-        `Platt calibration on cross-fitted out-of-fold logits (5 folds by slug hash): ` +
+        `Platt scaling on cross-fitted out-of-fold logits (5 folds by slug hash): ` +
         `p = sigmoid(${model.calibration.slope.toFixed(3)} x logit + ${model.calibration.intercept.toFixed(3)}). ` +
-        `The map is monotone, so it calibrates the shown probabilities without changing any AUC or rank.`,
+        `The map is monotone, so it rescales the shown probabilities without changing any AUC or rank; ` +
+        `the figures remain model estimates, not guaranteed calibrated probabilities.`,
     },
     model,
   };
