@@ -16,4 +16,4 @@ The run is deterministic: same snapshot, same bytes. It writes `out/board.json`,
 
 ---
 
-<sub>Entered on [make.fun](https://make.fun/?ref=REFERRAL_CODE_TODO&utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
+<sub>Entered on [make.fun](https://make.fun/?ref=14k5xqv3&utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
