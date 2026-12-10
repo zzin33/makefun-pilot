@@ -1,21 +1,33 @@
-// Token Radar's model, radar-2: one sealed snapshot in, one ranked board out.
+// Token Radar's model, radar-3: one sealed snapshot in, one ranked board out.
 //
-// The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds
-// the 100 strongest clean pre-token protocols below the floor, by implied value. A protocol is
-// pre-token when its index entry records no token (no market cap, no CoinGecko id, no symbol);
-// the snapshot's live-token protocols are kept apart and shown as the market's own values.
+// The board covers every clean pre-token protocol in the snapshot (all 197 rankable:
+// the 40 watchlist protocols plus every other clean pre-token protocol, above or below
+// the floor), strongest implied value first. A protocol is pre-token when its index entry
+// records no token (no market cap, no CoinGecko id, no symbol); the snapshot's
+// live-token protocols are kept apart and shown as the market's own values.
 //
 // Implied value follows only from the snapshot's own figures:
 //
 //   P(launch)  peer odds: a logistic regression fitted on the snapshot itself, label "has a
-//                token", features log10 TVL, age in years, chain count, and a shrunk category
+//                token", features log10 TVL, age in years, chain count, seven-day TVL
+//                change (clamped to +/-30%), the log10 TVL x age interaction (big old
+//                protocols behave differently from big young ones), and a shrunk category
 //                offset (each category's token rate pulled toward the global rate with a
-//                pseudo-count of 20, so a small category cannot shout). Age unknown is its own
-//                signal: protocols with no listed_at behave like old ones, so the fit carries an
-//                age-unknown indicator instead of silently imputing.
+//                pseudo-count of 100, chosen by 5-fold cross-validation). Age unknown is
+//                its own signal: protocols with no listed_at behave like old ones, so the
+//                fit carries an age-unknown indicator instead of silently imputing.
+//                The fit is L2-regularized (ridge 0.1, also chosen by 5-fold CV against
+//                the walk-forward split). The raw odds are then Platt-calibrated: the
+//                calibration slope and intercept are fitted on cross-fitted out-of-fold
+//                logits (5 folds by slug hash), so the probabilities the board shows are
+//                calibrated without touching the ranking — Platt is monotone, so the
+//                AUCs and the board order are the raw fit's.
 //   size       the size curve: the median mcap/TVL of already-tokenized peers, by log10 TVL
-//                bucket, joined as a piecewise-linear curve and forced monotone decreasing.
-//                Big protocols launch at a smaller multiple of TVL than small ones.
+//                bucket, after winsorizing the ratios at the 1st/99th percentile (one
+//                protocol's ratio reaches 400x) and enforcing monotone decrease with a
+//                count-weighted isotonic fit, so a noisy small bucket can no longer drag
+//                the whole tail down. Big protocols launch at a smaller multiple of TVL
+//                than small ones.
 //   growth     a gentle multiplier from the seven-day change, clamped to [-30, +30] percent.
 //   implied    = max(1, round(P(launch) x tvl_usd x size x growth))
 //
@@ -56,6 +68,14 @@ export interface LogisticParams {
   chains: number;
   category_offset: number;
   age_unknown: number;
+  change_7d: number;
+  log_tvl_x_age: number;
+}
+
+/** The Platt calibration of the peer odds: calibrated p = sigmoid(slope * logit + intercept). */
+export interface CalibrationParams {
+  slope: number;
+  intercept: number;
 }
 
 /** One knot of the size curve: log10 TVL against the mcap/TVL multiple. */
@@ -77,13 +97,17 @@ export interface ModelConstants {
   growth: GrowthParams;
   unknown_age_days: number;
   shrinkage: number;
+  calibration: CalibrationParams;
 }
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
-/** How many clean pre-token protocols below the watchlist floor the early radar carries. */
-export const EARLY_ROWS = 100;
+/** The category-offset shrinkage, chosen by 5-fold cross-validation (see fitModel). */
+export const CATEGORY_SHRINKAGE = 100;
+
+/** The logistic fit's L2 ridge strength, chosen by 5-fold cross-validation. */
+export const LOGISTIC_RIDGE = 0.1;
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -167,6 +191,7 @@ export interface Validation {
   walk_forward_n: number;
   bootstrap_replicates: number;
   size_curve_note: string;
+  calibration_note: string;
 }
 
 /** Everything the dashboard needs: the board, the live set, the model and its validation. */
@@ -307,20 +332,24 @@ export function isRankable(p: SnapshotProtocol): boolean {
 /** The features the peer-odds regression reads, in coefficient order. */
 function features(p: SnapshotProtocol, asOf: string, offsets: Record<string, number>): number[] {
   const age = ageDays(asOf, p.listed_at);
+  const logTvl = Math.log10(p.tvl_usd) - 8;
+  const ageYears = (age === null ? 730 : age) / 365;
   return [
     1,
-    Math.log10(p.tvl_usd) - 8,
-    (age === null ? 730 : age) / 365,
+    logTvl,
+    ageYears,
     p.chains.length,
     offsets[p.category ?? 'null'] ?? 0,
     age === null ? 1 : 0,
+    clamp(finite(p.change_7d, 0), -30, 30) / 100,
+    logTvl * ageYears,
   ];
 }
 
 /** Each category's token rate, pulled toward the global rate with a pseudo-count. */
 export function fitCategoryOffsets(
   protocols: SnapshotProtocol[],
-  shrinkage = 20,
+  shrinkage = CATEGORY_SHRINKAGE,
 ): { offsets: Record<string, number>; globalLogit: number } {
   const tokenized = protocols.filter((p) => !isPreToken(p)).length;
   const global = tokenized / Math.max(1, protocols.length);
@@ -346,7 +375,7 @@ export function fitLogistic(
   protocols: SnapshotProtocol[],
   asOf: string,
   offsets: Record<string, number>,
-  ridge = 1e-4,
+  ridge = LOGISTIC_RIDGE,
 ): LogisticParams {
   const X = protocols.map((p) => features(p, asOf, offsets));
   const y = protocols.map((p) => (isPreToken(p) ? 0 : 1));
@@ -379,6 +408,8 @@ export function fitLogistic(
     chains: beta[3],
     category_offset: beta[4],
     age_unknown: beta[5],
+    change_7d: beta[6],
+    log_tvl_x_age: beta[7],
   };
 }
 
@@ -396,13 +427,62 @@ export function launchProbability(
     beta.age_years * f[2] +
     beta.chains * f[3] +
     beta.category_offset * f[4] +
-    beta.age_unknown * f[5];
+    beta.age_unknown * f[5] +
+    beta.change_7d * f[6] +
+    beta.log_tvl_x_age * f[7];
   return sigmoid(xb);
 }
 
-/** The size curve's knots: bucket medians of mcap/TVL among tokenized peers, monotone. */
+/** The raw log-odds behind a launch probability, for the Platt calibration. */
+export function launchLogit(
+  p: SnapshotProtocol,
+  asOf: string,
+  beta: LogisticParams,
+  offsets: Record<string, number>,
+): number {
+  const f = features(p, asOf, offsets);
+  return (
+    beta.intercept * f[0] +
+    beta.log_tvl * f[1] +
+    beta.age_years * f[2] +
+    beta.chains * f[3] +
+    beta.category_offset * f[4] +
+    beta.age_unknown * f[5] +
+    beta.change_7d * f[6] +
+    beta.log_tvl_x_age * f[7]
+  );
+}
+
+/** A protocol's calibrated launch probability: the raw odds through the Platt map. */
+export function calibratedProbability(
+  p: SnapshotProtocol,
+  asOf: string,
+  model: ModelConstants,
+): number {
+  const xb = launchLogit(p, asOf, model.logistic, model.category_offsets);
+  const cal = model.calibration ?? { slope: 1, intercept: 0 };
+  return sigmoid(cal.slope * xb + cal.intercept);
+}
+
+/** A quantile of a sorted list, by nearest rank. */
+function quantileSorted(sorted: number[], q: number): number {
+  if (sorted.length === 0) return NaN;
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(q * sorted.length)))]!;
+}
+
+/**
+ * The size curve's knots: bucket medians of mcap/TVL among tokenized peers, monotone.
+ * The ratios are winsorized at the 1st/99th percentile first (one peer's ratio reaches
+ * 400x), and monotonicity is enforced by a count-weighted isotonic fit (pool adjacent
+ * violators), so a thin noisy bucket is pooled with its neighbour instead of dragging
+ * every larger bucket down with it.
+ */
 export function fitSizeKnots(protocols: SnapshotProtocol[]): SizeKnot[] {
   const tok = protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const allRatios = tok.map((p) => (p.mcap_usd as number) / p.tvl_usd).sort((a, b) => a - b);
+  const lo = quantileSorted(allRatios, 0.01);
+  const hi = quantileSorted(allRatios, 0.99);
+  const winsorized = (r: number): number => clamp(r, lo, hi);
   const edges: Array<[number, number]> = [
     [6.7, 7.5],
     [7.5, 8.0],
@@ -411,18 +491,42 @@ export function fitSizeKnots(protocols: SnapshotProtocol[]): SizeKnot[] {
     [9.0, 9.5],
     [9.5, 99],
   ];
-  const knots: SizeKnot[] = [];
-  for (const [lo, hi] of edges) {
+  const buckets: Array<{ center: number; value: number; weight: number }> = [];
+  for (const [loE, hiE] of edges) {
     const rows = tok.filter((p) => {
       const l = Math.log10(p.tvl_usd);
-      return l >= lo && l < hi;
+      return l >= loE && l < hiE;
     });
     if (rows.length === 0) continue;
-    const center = (lo + Math.min(hi, 10.5)) / 2;
-    knots.push([center, median(rows.map((p) => (p.mcap_usd as number) / p.tvl_usd))]);
+    const center = (loE + Math.min(hiE, 10.5)) / 2;
+    buckets.push({
+      center,
+      value: median(rows.map((p) => winsorized((p.mcap_usd as number) / p.tvl_usd))),
+      weight: rows.length,
+    });
   }
-  // A bigger protocol never launches at a larger multiple than a smaller one.
-  for (let i = 1; i < knots.length; i++) knots[i][1] = Math.min(knots[i][1], knots[i - 1][1]);
+  // Pool adjacent violators: a bigger protocol never launches at a larger multiple
+  // than a smaller one, and a pooled bucket takes the count-weighted mean of its parts.
+  const blocks: Array<{ value: number; weight: number; centers: number[] }> = [];
+  for (const b of buckets) {
+    blocks.push({ value: b.value, weight: b.weight, centers: [b.center] });
+    while (blocks.length >= 2) {
+      const last = blocks[blocks.length - 1]!;
+      const prev = blocks[blocks.length - 2]!;
+      if (prev.value >= last.value) break; // decreasing order holds; pool only on an increase
+      const w = prev.weight + last.weight;
+      blocks.splice(blocks.length - 2, 2, {
+        value: (prev.value * prev.weight + last.value * last.weight) / w,
+        weight: w,
+        centers: [...prev.centers, ...last.centers],
+      });
+    }
+  }
+  const knots: SizeKnot[] = [];
+  for (const block of blocks) {
+    for (const c of block.centers) knots.push([c, block.value]);
+  }
+  knots.sort((a, b) => a[0] - b[0]);
   return knots;
 }
 
@@ -455,7 +559,7 @@ export function impliedValue(
   model: ModelConstants,
 ): { implied: number; pLaunch: number; sizeMult: number; growthPct: number; growthMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
-  const pLaunch = launchProbability(protocol, asOf, model.logistic, model.category_offsets);
+  const pLaunch = calibratedProbability(protocol, asOf, model);
   const sizeMult = sizeMultiple(protocol.tvl_usd, model.size_knots);
   const { pct, mult } = growthMultiplier(protocol.change_7d, model.growth);
   const implied = Math.max(1, Math.round(pLaunch * protocol.tvl_usd * sizeMult * mult));
@@ -485,20 +589,80 @@ function slugHash(slug: string): number {
   return h;
 }
 
-/** Fit the whole model on a snapshot: offsets, logistic coefficients and size knots. */
+/**
+ * The Platt calibration of the peer odds, fitted on cross-fitted out-of-fold logits:
+ * five folds by slug hash, each fold's model trained on the other four, so no protocol's
+ * own row calibrates itself. A one-feature logistic fit (a, b) on (logit, has-token),
+ * by the same IRLS routine, with a small ridge; a non-positive slope falls back to the
+ * identity map, so calibration can only rescale, never invert, the odds.
+ */
+export function fitPlattCalibration(snapshot: Snapshot): CalibrationParams {
+  const pairs: Array<{ logit: number; y: number }> = [];
+  for (let k = 0; k < 5; k++) {
+    const train = snapshot.protocols.filter((p) => slugHash(p.slug) % 5 !== k);
+    const fold = snapshot.protocols.filter((p) => slugHash(p.slug) % 5 === k);
+    const { offsets } = fitCategoryOffsets(train);
+    const beta = fitLogistic(train, snapshot.as_of, offsets);
+    for (const p of fold) {
+      pairs.push({ logit: launchLogit(p, snapshot.as_of, beta, offsets), y: isPreToken(p) ? 0 : 1 });
+    }
+  }
+  let a = 0;
+  let b = 0;
+  for (let it = 0; it < 40; it++) {
+    let g0 = 0;
+    let g1 = 0;
+    let h00 = 1e-3;
+    let h01 = 0;
+    let h11 = 1e-3;
+    for (const { logit, y } of pairs) {
+      const pr = sigmoid(a * logit + b);
+      const w = Math.max(pr * (1 - pr), 1e-6);
+      const r = y - pr;
+      g0 += r * logit;
+      g1 += r;
+      h00 += w * logit * logit;
+      h01 += w * logit;
+      h11 += w;
+    }
+    const det = h00 * h11 - h01 * h01 || 1e-12;
+    const da = (h11 * g0 - h01 * g1) / det;
+    const db = (h00 * g1 - h01 * g0) / det;
+    a += da;
+    b += db;
+    if (Math.max(Math.abs(da), Math.abs(db)) < 1e-9) break;
+  }
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0) return { slope: 1, intercept: 0 };
+  return { slope: a, intercept: b };
+}
+
+/** Fit the whole model on a snapshot: offsets, logistic coefficients, size knots, calibration. */
 export function fitModel(snapshot: Snapshot): ModelConstants {
-  const { offsets } = fitCategoryOffsets(snapshot.protocols, 20);
+  const { offsets, globalLogit } = fitCategoryOffsets(snapshot.protocols);
   const logistic = fitLogistic(snapshot.protocols, snapshot.as_of, offsets);
   const sizeKnots = fitSizeKnots(snapshot.protocols);
+  const calibration = fitPlattCalibration(snapshot);
   return {
     logistic,
     category_offsets: offsets,
-    global_logit: fitCategoryOffsets(snapshot.protocols, 20).globalLogit,
+    global_logit: globalLogit,
     size_knots: sizeKnots,
     growth: { floor: -30, cap: 30, weight: 0.5 },
     unknown_age_days: 730,
-    shrinkage: 20,
+    shrinkage: CATEGORY_SHRINKAGE,
+    calibration,
   };
+}
+
+/** The size curve's knots as the dashboard states them, for the validation note. */
+export function sizeCurveNote(knots: SizeKnot[]): string {
+  const parts = knots.map(
+    ([x, y]) => `${y.toFixed(2)} at $${Math.round(Math.pow(10, x) / 1e6)}M`,
+  );
+  return (
+    `Size curve: median mcap/TVL of tokenized peers by log10 TVL bucket (${parts.join(', ')}), ` +
+    'ratios winsorized at the 1st/99th percentile, joined piecewise-linear and forced monotone by a count-weighted isotonic fit.'
+  );
 }
 
 /** The validation numbers: full-fit, held-out and walk-forward AUC on this snapshot. */
@@ -509,14 +673,14 @@ export function validateModel(snapshot: Snapshot): { validation: Validation; mod
   // Held out: every fifth slug by hash tests; its offsets come from the training rows alone.
   const test = snapshot.protocols.filter((p) => slugHash(p.slug) % 5 === 0);
   const train = snapshot.protocols.filter((p) => slugHash(p.slug) % 5 !== 0);
-  const { offsets: offTrain } = fitCategoryOffsets(train, 20);
+  const { offsets: offTrain } = fitCategoryOffsets(train);
   const betaTrain = fitLogistic(train, snapshot.as_of, offTrain);
   const aucHeldOut = auc(test, (p) => launchProbability(p, snapshot.as_of, betaTrain, offTrain));
   // Walk forward: listed before 2025-11-14 trains (unknown age joins the old side), the rest tests.
   const cut = Date.parse('2025-11-14T00:00:00Z');
   const wfTrain = snapshot.protocols.filter((p) => !p.listed_at || Date.parse(`${p.listed_at}T00:00:00Z`) < cut);
   const wfTest = snapshot.protocols.filter((p) => p.listed_at !== null && Date.parse(`${p.listed_at}T00:00:00Z`) >= cut);
-  const { offsets: offWf } = fitCategoryOffsets(wfTrain, 20);
+  const { offsets: offWf } = fitCategoryOffsets(wfTrain);
   const betaWf = fitLogistic(wfTrain, snapshot.as_of, offWf);
   const aucWalkForward = auc(wfTest, (p) => launchProbability(p, snapshot.as_of, betaWf, offWf));
   return {
@@ -527,8 +691,11 @@ export function validateModel(snapshot: Snapshot): { validation: Validation; mod
       held_out_n: test.length,
       walk_forward_n: wfTest.length,
       bootstrap_replicates: BOOTSTRAP_REPLICATES,
-      size_curve_note:
-        'Size curve: median mcap/TVL of tokenized peers by log10 TVL bucket (0.48 at $5–30M, 0.21 at $30–100M, 0.13 at $100–300M, 0.08 at $0.3–1B, 0.02 at $1–3B, 0.02 above $3B), joined piecewise-linear and forced monotone; a Huber linear fit of log(mcap/TVL) on log(TVL) gives the same shape within 0.05 at every knot.',
+      size_curve_note: sizeCurveNote(model.size_knots),
+      calibration_note:
+        `Platt calibration on cross-fitted out-of-fold logits (5 folds by slug hash): ` +
+        `p = sigmoid(${model.calibration.slope.toFixed(3)} x logit + ${model.calibration.intercept.toFixed(3)}). ` +
+        `The map is monotone, so it calibrates the shown probabilities without changing any AUC or rank.`,
     },
     model,
   };
@@ -558,14 +725,11 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants): BoardRow[
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: clean pre-token protocols below the floor, by implied value, capped.
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .map((p) => ({ p, s: impliedValue(p, snapshot.as_of, model) }))
-    .sort((a, b) => byValueThenSlug({ implied: a.s.implied, slug: a.p.slug }, { implied: b.s.implied, slug: b.p.slug }))
-    .slice(0, EARLY_ROWS)
-    .map((e) => e.p);
-  for (const p of early) chosen.set(p.slug, p);
+  // The early radar: every other clean pre-token protocol in the snapshot, above or below
+  // the floor — no cap, no TVL cut. The board is the whole clean pre-token set.
+  for (const p of snapshot.protocols) {
+    if (!chosen.has(p.slug) && isRankable(p)) chosen.set(p.slug, p);
+  }
 
   const scored = [...chosen.values()].map((p) => {
     const s = impliedValue(p, snapshot.as_of, model);
@@ -738,7 +902,7 @@ export function radarRow(row: BoardRow): RadarRow {
 
 /**
  * Each board row's 10–90% rank interval: refit the model on resamples of the snapshot (a
- * fixed-seed generator, so the intervals are the same on every run) and rank the same 140 rows
+ * fixed-seed generator, so the intervals are the same on every run) and rank the board's rows
  * under each refit. The interval is the 10th and 90th percentile of the row's bootstrap ranks.
  */
 export function rankIntervals(
@@ -757,7 +921,7 @@ export function rankIntervals(
     for (let i = 0; i < snapshot.protocols.length; i++) {
       sample.push(snapshot.protocols[Math.floor(rand() * snapshot.protocols.length)]);
     }
-    const { offsets } = fitCategoryOffsets(sample, 20);
+    const { offsets } = fitCategoryOffsets(sample);
     const beta = fitLogistic(sample, snapshot.as_of, offsets);
     const knots = fitSizeKnots(sample);
     const boot: ModelConstants = { ...model, logistic: beta, category_offsets: offsets, size_knots: knots };

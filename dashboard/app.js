@@ -1,4 +1,4 @@
-// Token Radar's plain dashboard, radar-2. It reads window.RADAR (written beside dashboard/
+// Token Radar's plain dashboard, radar-3. It reads window.RADAR (written beside dashboard/
 // by main.ts) and renders the ranked board, a filterable table, a per-protocol detail
 // drawer with the model's own inputs and the protocol's farm plan, plus the methodology
 // and validation panel and a model sandbox. No network: every byte it shows is in data.js.
@@ -32,7 +32,7 @@
     return Math.round(p * 100) + '%';
   }
 
-  // The model in one function, radar-2: peer launch odds (logistic, fitted on the snapshot)
+  // The model in one function, radar-3: peer launch odds (logistic, fitted on the snapshot)
   // times the size curve (piecewise-linear over the tokenized peers' median mcap/TVL) times
   // a gentle growth multiplier. The page recomputes a row from the snapshot figures and
   // checks the number board.json carries, so the page's code and the board's data are
@@ -56,13 +56,19 @@
     var b = DATA.model.logistic;
     var age = row.age_days === null || row.age_days === undefined ? 730 : row.age_days;
     var off = (DATA.model.category_offsets && DATA.model.category_offsets[row.category || 'null']) || 0;
+    var logTvl = Math.log10(row.tvl_usd) - 8;
+    var ageYears = age / 365;
+    var change = clamp(row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d, -30, 30) / 100;
     var xb = b.intercept
-      + b.log_tvl * (Math.log10(row.tvl_usd) - 8)
-      + b.age_years * (age / 365)
+      + b.log_tvl * logTvl
+      + b.age_years * ageYears
       + b.chains * (row.chains ? row.chains.length : 0)
       + b.category_offset * off
-      + b.age_unknown * (row.age_days === null || row.age_days === undefined ? 1 : 0);
-    return sigmoid(xb);
+      + b.age_unknown * (row.age_days === null || row.age_days === undefined ? 1 : 0)
+      + b.change_7d * change
+      + b.log_tvl_x_age * logTvl * ageYears;
+    var cal = DATA.model.calibration || { slope: 1, intercept: 0 };
+    return sigmoid(cal.slope * xb + cal.intercept);
   }
   function growthOf(row, weight) {
     var g = DATA.model.growth;
@@ -218,12 +224,12 @@
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' clean pre-token protocols below that floor, strongest implied value first. Implied value is a model, not a promise.' })
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The board ranks every clean pre-token protocol in the snapshot — the watchlist plus ' + DATA.early_size + ' more, above and below that floor — strongest implied value first. Implied value is a model, not a promise.' })
       ),
       el('div', { class: 'facts' },
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Early rows below the floor' }), el('b', { text: String(DATA.early_size) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Early rows beyond the watchlist' }), el('b', { text: String(DATA.early_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Live-token protocols set aside' }), el('b', { text: String(DATA.live_size) }))
       )
     );
@@ -353,22 +359,24 @@
       + ' + ' + b.age_years.toFixed(3) + ' \u00d7 age_years'
       + ' + ' + b.chains.toFixed(3) + ' \u00d7 chains'
       + ' + ' + b.category_offset.toFixed(3) + ' \u00d7 category_offset'
-      + ' + ' + b.age_unknown.toFixed(3) + ' \u00d7 age_unknown)';
+      + ' + ' + b.age_unknown.toFixed(3) + ' \u00d7 age_unknown'
+      + ' + ' + b.change_7d.toFixed(3) + ' \u00d7 clamp(change_7d, \u221230, 30) / 100'
+      + ' + ' + b.log_tvl_x_age.toFixed(3) + ' \u00d7 (log10 TVL \u2212 8) \u00d7 age_years), then Platt-calibrated (see below)';
     var aucLine = 'Peer-odds AUC: ' + (v.auc_full !== undefined ? v.auc_full.toFixed(3) : 'n/a') + ' in-sample, '
       + (v.auc_held_out !== undefined ? v.auc_held_out.toFixed(3) : 'n/a') + ' held-out (n=' + (v.held_out_n || 'n/a') + '), '
       + (v.auc_walk_forward !== undefined ? v.auc_walk_forward.toFixed(3) : 'n/a') + ' walk-forward (n=' + (v.walk_forward_n || 'n/a') + '). '
       + 'Held-out splits by slug hash, one in five rows testing, with category offsets fitted on the training rows alone; '
       + 'walk-forward trains on protocols listed before 2025-11-14 and tests the newer ones. The held-out and '
-      + 'walk-forward numbers are below the 0.80 the leaders report — this is a v1 fit on 758 rows, and the '
+      + 'walk-forward numbers are below the 0.80 the leaders report — this is a radar-3 fit on 758 rows, and the '
       + 'board is honest about it.';
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures, fitted on the snapshot itself at build time. No protocol name is special-cased, and no row is hand-picked.' }),
       el('div', { class: 'formula' }, formula),
       el('div', { class: 'formula' }, odds),
-      el('p', { class: 'sub', text: 'Size curve (median mcap/TVL of tokenized peers, piecewise-linear, monotone): ' + knots + '. Category offsets shrink each category\u2019s token rate toward the global rate with a pseudo-count of 20; age unknown is its own signal, not a silent imputation. Seven-day growth is clamped and gentle.' }),
+      el('p', { class: 'sub', text: 'Size curve (median mcap/TVL of tokenized peers, piecewise-linear, monotone): ' + knots + '. Ratios are winsorized at the 1st/99th percentile and monotonicity is a count-weighted isotonic fit, so a thin noisy bucket cannot drag the tail down. Category offsets shrink each category\u2019s token rate toward the global rate with a pseudo-count of ' + (DATA.model.shrinkage || 100) + '; age unknown is its own signal, not a silent imputation. Seven-day growth is clamped and gentle, and also enters the odds as its own feature. ' + (v.calibration_note || '') }),
       el('p', { class: 'sub', text: aucLine }),
-      el('p', { class: 'sub', text: 'Rank intervals come from ' + (v.bootstrap_replicates || 200) + ' seeded bootstrap refits of the whole model (fixed seed, so the intervals are reproducible): each row\u2019s 10–90% rank range over the refits. Data: ' + DATA.source + ', frozen ' + DATA.as_of + '. The early radar excludes bridges, canonical bridges, liquid staking, liquid restaking, restaked BTC, exchanges, wrapped/staked products, exchange-named products and versioned pools — 73 of 210 below-floor pre-token protocols, leaving 137 clean candidates, of which the board carries the top 100 by implied value.' })
+      el('p', { class: 'sub', text: 'Rank intervals come from ' + (v.bootstrap_replicates || 200) + ' seeded bootstrap refits of the whole model (fixed seed, so the intervals are reproducible): each row\u2019s 10–90% rank range over the refits. Data: ' + DATA.source + ', frozen ' + DATA.as_of + '. The early radar excludes bridges, canonical bridges, liquid staking, liquid restaking, restaked BTC, exchanges, wrapped/staked products, exchange-named products and versioned pools — 145 of the snapshot\u2019s 342 pre-token protocols, leaving 197 clean candidates, and the board carries all of them: the 40 watchlist protocols plus 157 more, above and below the floor.' })
     );
   }
 
@@ -395,7 +403,7 @@
     var reset = el('button', { class: 'button', type: 'button', text: 'Reset to the submitted model', onclick: function () { state.growthWeight = null; state.sizeScale = 1; render(); } });
     return el('section', { class: 'panel model' },
       el('h2', { text: 'Model sandbox — re-rank the board yourself' }),
-      el('p', { class: 'sub', text: 'Change a lever and the page re-scores every row with the same radar-2 arithmetic and re-ranks the board. This changes only what you see here; board.json, the submitted board, does not move.' + (sandboxActive() ? ' The sandbox is on: ranks below are the sandbox\u2019s, not the submitted board\u2019s.' : '') }),
+      el('p', { class: 'sub', text: 'Change a lever and the page re-scores every row with the same radar-3 arithmetic and re-ranks the board. This changes only what you see here; board.json, the submitted board, does not move.' + (sandboxActive() ? ' The sandbox is on: ranks below are the sandbox\u2019s, not the submitted board\u2019s.' : '') }),
       el('div', { class: 'sandbox' },
         el('div', { class: 'field' }, el('label', { for: 'gw', text: 'Growth weight (submitted: ' + DATA.model.growth.weight + ')' }), gw),
         el('div', { class: 'field' }, el('label', { for: 'ss', text: 'Size curve scale (submitted: 1)' }), ss),

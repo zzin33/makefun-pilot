@@ -1,4 +1,4 @@
-// A working token-radar-01 entry (Node 22, standard library only), radar-2.
+// A working token-radar-01 entry (Node 22, standard library only), radar-3.
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
 // fits the peer-odds model on the snapshot itself, scores every pre-token protocol, writes
